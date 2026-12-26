@@ -7,14 +7,6 @@ name: build-k50-panvk
 on:
   workflow_dispatch:
     inputs:
-      target:
-        description: "构建哪个基线"
-        type: choice
-        default: both
-        options:
-          - both
-          - tag-26.3.1
-          - head-main
       ndk:
         description: "NDK 目录名（留空 = 自动用 runner 上最新的）"
         type: string
@@ -40,7 +32,6 @@ jobs:
             ref: panvk-kbase-v26.3.1
           - label: head-main
             ref: main
-    if: github.event.inputs.target == 'both' || github.event.inputs.target == matrix.label
 
     steps:
       - name: 取驱动补丁仓库（${{ matrix.ref }}）

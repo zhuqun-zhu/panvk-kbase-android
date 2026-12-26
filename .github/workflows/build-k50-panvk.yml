@@ -64,6 +64,26 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/meson" --version
 
+      - name: 宿主 libdrm 2.4.125（原生构建需要，apt 版本过旧）
+        run: |
+          set -euo pipefail
+          if pkg-config --atleast-version=2.4.125 libdrm; then
+            echo "已有满足版本的 libdrm: $(pkg-config --modversion libdrm)"
+          else
+            echo "apt 的 libdrm 不满足要求，按仓库 pin（build-android-deps.sh）从源码装 2.4.125..."
+            rm -rf /tmp/libdrm-src /tmp/libdrm-build
+            git clone -q --depth 1 -b libdrm-2.4.125 https://gitlab.freedesktop.org/mesa/drm.git /tmp/libdrm-src
+            meson setup /tmp/libdrm-build /tmp/libdrm-src --prefix=/usr/local -Dbuildtype=release \
+              -Ddefault_library=shared \
+              -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled \
+              -Dvmwgfx=disabled -Domap=disabled -Dexynos=disabled -Dfreedreno=disabled \
+              -Dtegra=disabled -Dvc4=disabled -Detnaviv=disabled -Dcairo-tests=disabled \
+              -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false -Dudev=false
+            sudo ninja -C /tmp/libdrm-build install
+            sudo ldconfig
+            echo "libdrm: $(pkg-config --modversion libdrm)"
+          fi
+
       - name: 选择 Android NDK
         run: |
           set -euo pipefail

@@ -64,6 +64,28 @@ jobs:
           # 装在用户目录会让 root 找不到 mesonbuild 模块。
           sudo python3 -m pip install --break-system-packages "meson>=1.4"
           meson --version
+          # 宿主工具（bootstrap-host-tools.sh 用 -Dmesa-clc=enabled -Dllvm=enabled 配置，
+          # 编 mesa_clc / vtn_bindgen2 / panfrost_compile）按 Mesa 钉定提交的硬性要求补齐：
+          #   * LLVMSPIRVLib：版本必须 >= 18.1 且 < 18.2（配 runner 的 LLVM 18.1.3；
+          #     noble 的 libllvmspirvlib-18-dev = 18.1.0.0，实测 .pc 版本满足）
+          #   * SPIRV-Tools >= 2024.1（noble-updates 的 spirv-tools 包自带静态库 + 头文件
+          #     + SPIRV-Tools.pc，实测 .pc 版本 2025.1.1 达标）
+          #   * clang-cpp：Mesa 会去 llvm-config 的 libdir 找共享 libclang-cpp.so，
+          #     找不到会回退找一串静态 clang 模块（同样 required），装 dev 包一步到位。
+          sudo apt-get install -y --no-install-recommends \
+            libllvmspirvlib-18-dev spirv-tools libclang-cpp18-dev
+          # 依赖自检：不满足就在这步早停，日志能直接看到差什么
+          LVC="$(command -v llvm-config-18 || command -v llvm-config || true)"
+          if [ -n "$LVC" ]; then
+            echo "llvm: $("$LVC" --version) prefix=$("$LVC" --prefix) libdir=$("$LVC" --libdir)"
+            ls -l "$("$LVC" --libdir)"/libclang-cpp* 2>/dev/null \
+              || echo "WARN: libclang-cpp 不在 llvm libdir（后续若报 clang 相关错，看这条）"
+          else
+            echo "WARN: 没找到 llvm-config"
+          fi
+          pkg-config --modversion LLVMSPIRVLib
+          pkg-config --atleast-version=2024.1 SPIRV-Tools
+          pkg-config --modversion SPIRV-Tools
 
       - name: 宿主 libdrm 2.4.125（原生构建需要，apt 版本过旧）
         run: |

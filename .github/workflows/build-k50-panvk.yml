@@ -1,328 +1,157 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-apply-idroid-fixes.py — 在已打好 panvk-kbase 补丁栈的 Mesa 源码树上，叠加
-iDroid 兼容所需的 4 处修复。
+name: build-k50-panvk
 
-来源：tiann/iDroid issue #3748 中报告者对"可用于 iDroid 的 PanVK 自建驱动"
-所描述的 4 处本地修改。
+# 在 GitHub 云端把 PanVK 驱动编出来（aarch64 的 libvulkan_panfrost.so），
+# 供 K50（天玑8100 / Mali-G610 / kbase r32p1 uAPI 1.5）在 iDroid 里替换使用。
+# 说明见仓库根目录 README.md。
 
-用法：
-    python3 tools/apply-idroid-fixes.py --tree work/mesa-universal \
-            [--report dist/fix-report.txt]
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "构建哪个基线"
+        type: choice
+        default: both
+        options:
+          - both
+          - tag-26.3.1
+          - head-main
+      ndk:
+        description: "NDK 目录名（留空 = 自动用 runner 上最新的）"
+        type: string
+        default: ""
+      apply_fixes:
+        description: "叠加 iDroid 需要的 4 处修复"
+        type: boolean
+        default: true
 
-设计原则
-  * 只做"定位锚点 + 机械改写"，四处置换彼此独立判定，一处失败不影响其它；
-  * 每处都会打印 FOUND / APPLIED / NOT-FOUND，未命中的打印上下文，便于下一轮修正；
-  * 不联网、不碰构建脚本；改写结果仍需编译器验证（CI 里就是这道关）。
-"""
+permissions:
+  contents: read
 
-import argparse
-import re
-import sys
-from pathlib import Path
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: tag-26.3.1
+            ref: panvk-kbase-v26.3.1
+          - label: head-main
+            ref: main
+    if: github.event.inputs.target == 'both' || github.event.inputs.target == matrix.label
 
-RESULTS = []  # (fix_id, status, detail)
+    steps:
+      - name: 取驱动补丁仓库（${{ matrix.ref }}）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          fetch-depth: 1
 
+      - name: 清理磁盘（Mesa 构建需要十几 GB）
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/local/lib/android/sdk/system-images || true
+          sudo apt-get clean
+          df -h /
 
-def record(fid, status, detail=""):
-    RESULTS.append((fid, status, detail))
-    print(f"[{fid}] {status}{(': ' + detail) if detail else ''}", flush=True)
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config git ca-certificates \
+            python3 python3-pip python3-setuptools python3-mako python3-yaml \
+            bison flex cmake zlib1g-dev libexpat1-dev \
+            libx11-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev \
+            libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
+            libxshmfence-dev libxrandr-dev
 
+      - name: 选择 Android NDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_ROOT=${ANDROID_NDK_ROOT:-<unset>}"
+          ls -1 "$ANDROID_HOME/ndk" 2>/dev/null || echo "runner 上没预装 NDK"
+          if [ -n "${{ inputs.ndk }}" ]; then
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${{ inputs.ndk }}" >> "$GITHUB_ENV"
+            echo "指定 NDK: ${{ inputs.ndk }}"
+          fi
 
-def c_sources(root: Path):
-    src = root / "src"
-    for p in src.rglob("*.c"):
-        yield p
-    for p in src.rglob("*.h"):
-        yield p
+      - name: git 身份（补丁栈用 git am 提交）
+        run: |
+          git config --global user.name  "k50-panvk-builder"
+          git config --global user.email "k50-panvk-builder@users.noreply.github.com"
 
+      - name: 取固定版本的 Mesa 源码
+        run: |
+          set -euo pipefail
+          REPO=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaRepo'])")
+          COMMIT=$(python3 -c "import json;print(json.load(open('sources.lock'))['mesaCommit'])")
+          echo "mesa: $REPO @ $COMMIT"
+          mkdir -p work
+          git init -q work/mesa
+          git -C work/mesa remote add origin "$REPO" || true
+          # 先按 sha 浅拉；服务器拒绝按 sha fetch 时，退回"全史、不下 blob"再检出固定提交
+          if ! git -C work/mesa fetch --depth 1 origin "$COMMIT"; then
+            echo "按 sha 拉取被拒，改为 --filter=blob:none 拉 main 全史"
+            git -C work/mesa fetch --filter=blob:none origin main
+          fi
+          git -C work/mesa checkout -q --detach "$COMMIT"
+          HEAD_SHA=$(git -C work/mesa rev-parse HEAD)
+          echo "mesa HEAD=$HEAD_SHA"
+          [ "$HEAD_SHA" = "$COMMIT" ] || { echo "ERROR: 检出的不是 sources.lock 固定提交"; exit 1; }
+          echo "MESA_COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          git -C work/mesa log -1 --format='%H %s'
 
-def insert_after_includes(text: str, block: str) -> str:
-    """把 block 插到最后一个顶层 #include 之后（没有则插到文件开头）。"""
-    lines = text.splitlines(keepends=True)
-    last = -1
-    for i, ln in enumerate(lines):
-        if re.match(r"^[\s\ufeff]*#\s*include\b", ln):
-            last = i
-    if last < 0:
-        return block + "\n" + text
-    head = "".join(lines[: last + 1])
-    tail = "".join(lines[last + 1 :])
-    return head + "\n" + block + "\n" + tail
+      - name: 建立工作树并应用整条补丁栈
+        run: |
+          set -euo pipefail
+          git -C work/mesa worktree add --detach "$PWD/work/mesa-universal" "$MESA_COMMIT"
+          bash ./scripts/prepare-rc5-tree.sh --mesa "$PWD/work/mesa-universal"
 
+      - name: 叠加 iDroid 4 处修复
+        if: ${{ inputs.apply_fixes }}
+        run: |
+          set -euo pipefail
+          python3 tools/apply-idroid-fixes.py \
+            --tree "$PWD/work/mesa-universal" \
+            --report "$PWD/fix-report.txt"
+          echo '--- 复检关键改动 ---'
+          grep -rn "kbase_node_path\[0\])" "$PWD/work/mesa-universal/src/panfrost/vulkan" | head -n 5 || true
+          grep -rn "vk_android_idroid_first_seekable_fd" "$PWD/work/mesa-universal/src/vulkan/runtime/vk_android.c" | head -n 3 || true
+          grep -rn "vk_idroid_timedwait" "$PWD/work/mesa-universal/src/vulkan/util/vk_sync_timeline.c" | head -n 3 || true
 
-# ----------------------------------------------------------------------------
-# 修复 1：kbase 上不能拷贝 syncobj payload
-#   only set device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads when
-#   !physical_device->kbase_node_path[0]，否则 vkQueueSignalReleaseImageANDROID
-#   返回 VK_ERROR_UNKNOWN(-13)，画面全黑。
-# ----------------------------------------------------------------------------
-ASSIGN_RE = re.compile(
-    r"^(?P<ind>[ \t]*)(?P<lhs>[A-Za-z_]\w*(?:->\w+)*)\.copy_sync_payloads\s*=\s*"
-    r"vk_drm_syncobj_copy_payloads\s*;"
-)
-ASSIGN_ALT_RE = re.compile(
-    r"^(?P<ind>[ \t]*)(?P<lhs>[A-Za-z_]\w*(?:->\w+)*)\.copy_sync_payloads\s*="
-)
+      - name: 交叉编译 Android arm64 驱动
+        run: |
+          set -euo pipefail
+          export MESA="$PWD/work/mesa-universal"
+          export PANVK_JOBS=4
+          bash ./scripts/build-android.sh --profile g615-v11-csf
 
+      - name: 校验产物并算哈希
+        run: |
+          set -euo pipefail
+          SO="dist/android-g615-v11-csf/libvulkan_panfrost.so"
+          ls -l "$SO"
+          python3 - "$SO" <<'PY'
+          import sys
+          so = sys.argv[1]
+          b = open(so, 'rb').read()
+          assert b[:4] == b'\x7fELF', "不是 ELF"
+          assert b[4] == 2, "不是 64 位"
+          assert int.from_bytes(b[18:20], 'little') == 183, "不是 AArch64"
+          print(f"ELF AArch64 OK, size={len(b)} bytes")
+          PY
+          sha256sum "$SO" | tee sha256sum.txt
+          cp fix-report.txt fix-report-${{ matrix.label }}.txt 2>/dev/null || true
 
-def fix1_copy_sync_payloads(root: Path):
-    hit = 0
-    for p in c_sources(root):
-        try:
-            text = p.read_text(encoding="utf-8", errors="surrogateescape")
-        except OSError:
-            continue
-        if "copy_sync_payloads" not in text:
-            continue
-        lines = text.splitlines(keepends=True)
-        out, changed = [], False
-        for i, ln in enumerate(lines):
-            raw = ln.rstrip("\n")
-            m = ASSIGN_RE.match(raw) or (
-                ASSIGN_ALT_RE.match(raw)
-                if "vk_drm_syncobj_copy_payloads" in raw
-                else None
-            )
-            if not m:
-                out.append(ln)
-                continue
-            guard_ctx = "".join(lines[max(0, i - 4) : i + 1])
-            if "kbase_node_path" in guard_ctx:
-                out.append(ln)
-                continue
-            base = m.group("lhs").split("->")[0]
-            ind = m.group("ind")
-            # 优先复用所在函数里已有的 physical_device / phys_dev 局部变量
-            scope = "".join(lines[max(0, i - 150) : i])
-            if re.search(r"\bphysical_device\b", scope):
-                expr = "!physical_device->kbase_node_path[0]"
-            elif re.search(r"\bphys_dev\b", scope):
-                expr = "!phys_dev->kbase_node_path[0]"
-            else:
-                expr = (
-                    f"!to_panvk_physical_device({base}->vk.physical)"
-                    f"->kbase_node_path[0]"
-                )
-            guard = (
-                f"{ind}#ifdef HAVE_PAN_KMOD_KBASE\n"
-                f"{ind}if ({expr})\n"
-                f"{ind}#endif\n"
-            )
-            out.append(guard)
-            out.append(ln)
-            changed = True
-            hit += 1
-        if changed:
-            p.write_text("".join(out), encoding="utf-8", errors="surrogateescape")
-            print(f"    patched {p.relative_to(root)}")
-    if hit:
-        record("fix1/copy_sync_payloads", "APPLIED", f"{hit} 处赋值点已加 kbase 守卫")
-    else:
-        record(
-            "fix1/copy_sync_payloads",
-            "NOT-FOUND",
-            "未找到 'copy_sync_payloads = vk_drm_syncobj_copy_payloads' 赋值点",
-        )
-
-
-# ----------------------------------------------------------------------------
-# 修复 2：vk_android_import_anb_memory() 只认可寻址（dma-buf）fd
-#   遍历全部 numFds，跳过 lseek 失败的 fd（同步栅栏），
-#   只对可寻址 dma-buf 调 GetMemoryFdPropertiesKHR；不支持的布局回退线性。
-# ----------------------------------------------------------------------------
-FIX2_HELPER = """\
-/* idroid: an AHardwareBuffer native handle may carry a sync-fence fd next to
- * the dma-buf (MediaTek gralloc does).  Importing/querying those fds fails
- * with VK_ERROR_INVALID_EXTERNAL_HANDLE, so only seekable fds are used. */
-static int
-vk_android_idroid_first_seekable_fd(const native_handle_t *h)
-{
-   if (!h || h->numFds <= 0)
-      return -1;
-   for (int i = 0; i < h->numFds; i++) {
-      int fd = h->data[i];
-      if (fd >= 0 && lseek(fd, 0, SEEK_END) > 0)
-         return fd;
-   }
-   return h->data[0];
-}
-"""
-
-
-def find_function_body(text: str, name: str):
-    """返回 (body_start, body_end) 或 None；用大括号配对，容忍跨行签名。"""
-    m = re.search(rf"\b{re.escape(name)}\s*\(", text)
-    if not m:
-        return None
-    start = text.find("{", m.end())
-    if start < 0:
-        return None
-    depth, i = 0, start
-    while i < len(text):
-        ch = text[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return (start, i + 1)
-        i += 1
-    return None
-
-
-def fix2_anb_import(root: Path):
-    target = root / "src/vulkan/runtime/vk_android.c"
-    if not target.exists():
-        record("fix2/anb_import", "NOT-FOUND", "缺少 src/vulkan/runtime/vk_android.c")
-        return
-    text = target.read_text(encoding="utf-8", errors="surrogateescape")
-    if "vk_android_idroid_first_seekable_fd" in text:
-        record("fix2/anb_import", "ALREADY", "该文件已含 seekable-fd 辅助函数")
-        return
-    span = find_function_body(text, "vk_android_import_anb_memory")
-    if not span:
-        record(
-            "fix2/anb_import",
-            "NOT-FOUND",
-            "未找到 vk_android_import_anb_memory()（可能已改名或不存在）",
-        )
-        return
-    b0, b1 = span
-    body = text[b0:b1]
-    new_body, how = body, None
-
-    if "handle->data[0]" in new_body:
-        new_body = new_body.replace(
-            "handle->data[0]", "vk_android_idroid_first_seekable_fd(handle)"
-        )
-        how = "handle->data[0] -> first seekable fd"
-    elif re.search(r"for\s*\([^)]*numFds", new_body):
-        out = []
-        for ln in new_body.splitlines(keepends=True):
-            out.append(ln)
-            m = re.match(
-                r"^(\s*)(?:int\s+)?fd\s*=\s*.*(?:handle->data\[|->data\[)", ln
-            )
-            if m:
-                ind = m.group(1)
-                out.append(
-                    f"{ind}if (fd < 0 || lseek(fd, 0, SEEK_END) < 0)\n"
-                    f"{ind}   continue; /* 同步栅栏 fd，不是 dma-buf */\n"
-                )
-        if "".join(out) != body:
-            new_body = "".join(out)
-            how = "numFds 循环内注入 lseek 跳过"
-    if how is None:
-        record(
-            "fix2/anb_import",
-            "NOT-FOUND",
-            "函数体内既无 handle->data[0] 也无 numFds 循环，需人工看上下文",
-        )
-        print(body[:1200])
-        return
-    text = text[:b0] + new_body + text[b1:]
-    text = insert_after_includes(text, FIX2_HELPER)
-    target.write_text(text, encoding="utf-8", errors="surrogateescape")
-    record("fix2/anb_import", "APPLIED", how)
-
-
-# ----------------------------------------------------------------------------
-# 修复 3/4：UINT64_MAX 超时要用无期限等待，避开 bionic timedwait 溢出
-#   vk_sync_timeline.c / panvk_physical_device.c
-# ----------------------------------------------------------------------------
-TIMEWAIT_HELPER = """\
-/* idroid: bionic's timed wait overflows for UINT64_MAX (wait forever)
- * deadlines; use the untimed wait in that case. */
-static inline void
-vk_idroid_timedwait(struct u_cnd_monotonic *cond, struct u_mtx *mtx,
-                    uint64_t abs_timeout_ns)
-{
-   if (abs_timeout_ns == UINT64_MAX) {
-      u_cnd_monotonic_wait(cond, mtx);
-      return;
-   }
-   u_cnd_monotonic_timedwait(cond, mtx, abs_timeout_ns);
-}
-"""
-
-
-def apply_timewait_fix(fid: str, path: Path, root: Path):
-    text = path.read_text(encoding="utf-8", errors="surrogateescape")
-    if "vk_idroid_timedwait" in text:
-        record(fid, "ALREADY", str(path.relative_to(root)))
-        return
-    if "u_cnd_monotonic_timedwait" not in text:
-        record(fid, "NOT-FOUND", f"{path.name} 内没有 u_cnd_monotonic_timedwait 调用")
-        return
-    idx = text.find("u_cnd_monotonic_timedwait")
-    head, tail = text[:idx], text[idx:]
-    n = tail.count("u_cnd_monotonic_timedwait(")
-    tail = tail.replace("u_cnd_monotonic_timedwait(", "vk_idroid_timedwait(")
-    text = insert_after_includes(head, TIMEWAIT_HELPER) + tail
-    path.write_text(text, encoding="utf-8", errors="surrogateescape")
-    record(fid, "APPLIED", f"{path.name}：改写 {n} 处调用")
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--tree", required=True, help="打好补丁栈的 Mesa 工作树")
-    ap.add_argument("--report", default=None, help="把结果写到这个文件")
-    args = ap.parse_args()
-    root = Path(args.tree).resolve()
-    if not (root / "src/panfrost/vulkan").is_dir():
-        print(f"错误：{root} 不像 Mesa 树（缺 src/panfrost/vulkan）")
-        sys.exit(2)
-
-    print(f"== apply-idroid-fixes: {root}")
-    fix1_copy_sync_payloads(root)
-    fix2_anb_import(root)
-
-    tl = root / "src/vulkan/util/vk_sync_timeline.c"
-    if tl.exists():
-        apply_timewait_fix("fix3/vk_sync_timeline", tl, root)
-    else:
-        record("fix3/vk_sync_timeline", "NOT-FOUND", "缺少 src/vulkan/util/vk_sync_timeline.c")
-
-    pd_dir = root / "src/panfrost/vulkan"
-    pd = list(pd_dir.glob("panvk_physical_device.c")) + list(
-        pd_dir.glob("panvk_vX_physical_device.c")
-    )
-    hit = False
-    for p in pd:
-        try:
-            body = p.read_text(encoding="utf-8", errors="surrogateescape")
-        except OSError:
-            continue
-        if "u_cnd_monotonic_timedwait" in body:
-            apply_timewait_fix("fix4/panvk_physical_device", p, root)
-            hit = True
-    if not hit:
-        record(
-            "fix4/panvk_physical_device",
-            "NOT-FOUND",
-            "panvk physical device 里没有 u_cnd_monotonic_timedwait 调用",
-        )
-
-    print("\n== 汇总")
-    for fid, status, detail in RESULTS:
-        print(f"   {fid:32s} {status:10s} {detail}")
-
-    if args.report:
-        rp = Path(args.report)
-        rp.parent.mkdir(parents=True, exist_ok=True)
-        with rp.open("w", encoding="utf-8") as f:
-            for fid, status, detail in RESULTS:
-                f.write(f"{fid}\t{status}\t{detail}\n")
-        print(f"\n报告已写入 {rp}")
-
-    # 故意不因个别修复未命中而失败：先拿到一个可加载的 .so 再迭代。
-    applied = sum(1 for _, s, _ in RESULTS if s in ("APPLIED", "ALREADY"))
-    print(f"\n{applied}/{len(RESULTS)} 处修复已就位")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: panvk-${{ matrix.label }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/android-g615-v11-csf/libvulkan_panfrost.so
+            sha256sum.txt
+            fix-report*.txt

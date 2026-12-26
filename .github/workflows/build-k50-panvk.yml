@@ -59,10 +59,11 @@ jobs:
             libx11-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev \
             libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev \
             libxshmfence-dev libxrandr-dev
-          # Ubuntu 24.04 apt 的 meson 只有 1.3.2，Mesa 要求 >= 1.4.0：改用 pip 装新版
-          python3 -m pip install --user --break-system-packages "meson>=1.4"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/meson" --version
+          # Ubuntu 24.04 apt 的 meson 只有 1.3.2，Mesa 要求 >= 1.4.0：改用 pip 装新版。
+          # 装到系统级（/usr/local）：libdrm 的 sudo ninja install 会以 root 调 meson，
+          # 装在用户目录会让 root 找不到 mesonbuild 模块。
+          sudo python3 -m pip install --break-system-packages "meson>=1.4"
+          meson --version
 
       - name: 宿主 libdrm 2.4.125（原生构建需要，apt 版本过旧）
         run: |

@@ -444,21 +444,84 @@ jobs:
           """
 
 
+          def iter_monotonic_timedwait_calls(text: str):
+              """逐个产出 (start, end, args) 的 u_cnd_monotonic_timedwait(...) 调用，容忍跨行。"""
+              key = "u_cnd_monotonic_timedwait("
+              idx = 0
+              while True:
+                  i = text.find(key, idx)
+                  if i < 0:
+                      return
+                  if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+                      idx = i + 1
+                      continue
+                  depth, k = 0, i + len(key) - 1
+                  while k < len(text):
+                      if text[k] == "(":
+                          depth += 1
+                      elif text[k] == ")":
+                          depth -= 1
+                          if depth <= 0:
+                              break
+                      k += 1
+                  if k >= len(text):
+                      idx = i + 1
+                      continue
+                  yield i, k + 1, text[i + len(key) : k]
+                  idx = k + 1
+
+
+          def split_top_args(args: str):
+              """按顶层逗号切参数（忽略嵌套括号）。"""
+              out, depth, cur = [], 0, []
+              for ch in args:
+                  if ch == "(":
+                      depth += 1
+                  elif ch == ")":
+                      depth -= 1
+                  if ch == "," and depth == 0:
+                      out.append("".join(cur))
+                      cur = []
+                  else:
+                      cur.append(ch)
+              if cur:
+                  out.append("".join(cur))
+              return [a.strip() for a in out]
+
+
           def apply_timewait_fix(fid: str, path: Path, root: Path):
+              # 参数感知（CI 实证 panvk_physical_device.c 存在 timespec 变体调用：第三参是
+              # &abs_timeout_ts。UINT64_MAX 纳秒溢出修法只适用于传 uint64 的调用点；
+              # timespec 变体不改写，否则签名不匹配必炸）。
               text = path.read_text(encoding="utf-8", errors="surrogateescape")
               if "vk_idroid_timedwait" in text:
                   record(fid, "ALREADY", str(path.relative_to(root)))
                   return
-              if "u_cnd_monotonic_timedwait" not in text:
-                  record(fid, "NOT-FOUND", f"{path.name} 内没有 u_cnd_monotonic_timedwait 调用")
+              calls = list(iter_monotonic_timedwait_calls(text))
+              if not calls:
+                  record(fid, "NOT-FOUND", f"{path.name} 内没有 u_cnd_monotonic_timedwait(...) 调用")
                   return
-              idx = text.find("u_cnd_monotonic_timedwait")
-              head, tail = text[:idx], text[idx:]
-              n = tail.count("u_cnd_monotonic_timedwait(")
-              tail = tail.replace("u_cnd_monotonic_timedwait(", "vk_idroid_timedwait(")
-              text = insert_after_includes(head, TIMEWAIT_HELPER) + tail
+              ns_calls, ts_calls = [], 0
+              for start, end, args in calls:
+                  parts = split_top_args(args)
+                  if len(parts) == 3 and not parts[2].startswith("&"):
+                      ns_calls.append((start, end))
+                  else:
+                      ts_calls += 1
+              if not ns_calls:
+                  record(
+                      fid,
+                      "SKIPPED",
+                      f"{path.name}：{ts_calls} 处调用均为 timespec 变体（第三参以 & 取地址），不改写",
+                  )
+                  return
+              for start, end in reversed(ns_calls):
+                  args_txt = text[start + len("u_cnd_monotonic_timedwait(") : end - 1]
+                  text = text[:start] + "vk_idroid_timedwait(" + args_txt + ")" + text[end:]
+              text = insert_after_includes(text, TIMEWAIT_HELPER)
               path.write_text(text, encoding="utf-8", errors="surrogateescape")
-              record(fid, "APPLIED", f"{path.name}：改写 {n} 处调用")
+              note = f"，跳过 {ts_calls} 处 timespec 变体" if ts_calls else ""
+              record(fid, "APPLIED", f"{path.name}：改写 {len(ns_calls)} 处纳秒版调用{note}")
 
 
           def main():

@@ -72,14 +72,24 @@ jobs:
           #     + SPIRV-Tools.pc，实测 .pc 版本 2025.1.1 达标）
           #   * clang-cpp：Mesa 会去 llvm-config 的 libdir 找共享 libclang-cpp.so，
           #     找不到会回退找一串静态 clang 模块（同样 required），装 dev 包一步到位。
+          #   * clang 头文件：mesa 的 src/compiler/clc/clc_helpers.cpp 直接 include
+          #     <clang/Config/config.h>（clang 内部头，只在 libclang-18-dev 里，
+          #     装在 /usr/lib/llvm-18/include/clang/…，共 700+ 个头文件）。
           sudo apt-get install -y --no-install-recommends \
-            libllvmspirvlib-18-dev spirv-tools libclang-cpp18-dev
+            libllvmspirvlib-18-dev spirv-tools libclang-cpp18-dev libclang-18-dev
           # 依赖自检：不满足就在这步早停，日志能直接看到差什么
           LVC="$(command -v llvm-config-18 || command -v llvm-config || true)"
           if [ -n "$LVC" ]; then
             echo "llvm: $("$LVC" --version) prefix=$("$LVC" --prefix) libdir=$("$LVC" --libdir)"
             ls -l "$("$LVC" --libdir)"/libclang-cpp* 2>/dev/null \
               || echo "WARN: libclang-cpp 不在 llvm libdir（后续若报 clang 相关错，看这条）"
+            INC="$("$LVC" --includedir)"
+            if [ -f "$INC/clang/Config/config.h" ]; then
+              echo "clang 头文件 OK: $INC/clang/Config/config.h"
+            else
+              echo "ERROR: 缺 $INC/clang/Config/config.h（clc_helpers.cpp 直接 include，装 libclang-18-dev）"
+              exit 1
+            fi
           else
             echo "WARN: 没找到 llvm-config"
           fi

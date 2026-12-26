@@ -29,7 +29,8 @@ jobs:
       matrix:
         include:
           - label: tag-26.3.1
-            ref: panvk-kbase-v26.3.1
+            # fork 不带 tag，改用上游 tag panvk-kbase-v26.3.1 指向的提交号
+            ref: 3c82008657f3edd44cc5fbed4c2f80f8a29c90fc
           - label: head-main
             ref: main
 
@@ -104,6 +105,12 @@ jobs:
         if: ${{ inputs.apply_fixes }}
         run: |
           set -euo pipefail
+          # 旧基线的提交里还没有 tools/，从 main 分支拉取修复脚本
+          if [ ! -f tools/apply-idroid-fixes.py ]; then
+            mkdir -p tools
+            curl -fsSL -o tools/apply-idroid-fixes.py \
+              "https://raw.githubusercontent.com/${{ github.repository }}/main/tools/apply-idroid-fixes.py"
+          fi
           python3 tools/apply-idroid-fixes.py \
             --tree "$PWD/work/mesa-universal" \
             --report "$PWD/fix-report.txt"

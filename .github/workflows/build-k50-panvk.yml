@@ -316,25 +316,54 @@ jobs:
 
 
           # ----------------------------------------------------------------------------
-          # 修复 2：vk_android_import_anb_memory() 只认可寻址（dma-buf）fd
-          #   遍历全部 numFds，跳过 lseek 失败的 fd（同步栅栏），
-          #   只对可寻址 dma-buf 调 GetMemoryFdPropertiesKHR；不支持的布局回退线性。
+          # 修复 2：vk_android_import_anb_memory() 不能只拿 data[0] 当 dma-buf
+          #   真实源码（Mesa 5a07217f）拿到 data[0] 后直接调 GetMemoryFdPropertiesKHR。
+          #   MediaTek gralloc 可能把同步栅栏 fd 放在前面、图像 fd 在后，或多个 fd
+          #   都可寻址；拿错 fd 查询/导入会失败或呈现路径卡死（K50 实测：渲染 pass
+          #   全跑完但 present 命令缓冲 5 秒不完成，黑屏死锁）。
+          #
+          #   改法（策略 B，K50 验证轮）：不再用 lseek 抽 fd，而是把函数体内
+          #   "取 fd -> 查询属性"的段重写为遍历 numFds：逐个 fd 调
+          #   GetMemoryFdPropertiesKHR，选第一个返回 SUCCESS 且与
+          #   mem_reqs.memoryTypeBits 有交集的 fd；查完都失败则回退原 fd 报错误。
           # ----------------------------------------------------------------------------
           FIX2_HELPER = """\
-          /* idroid: an AHardwareBuffer native handle may carry a sync-fence fd next to
-           * the dma-buf (MediaTek gralloc does).  Importing/querying those fds fails
-           * with VK_ERROR_INVALID_EXTERNAL_HANDLE, so only seekable fds are used. */
+          /* idroid: MTK gralloc may place a sync-fence fd before the image dma-buf
+           * (or several seekable fds); picking data[0] blind can query/import the
+           * wrong fd and wedge the present path.  Probe each fd with
+           * GetMemoryFdPropertiesKHR and keep the first one that both succeeds and
+           * has memory types compatible with the image. */
           static int
-          vk_android_idroid_first_seekable_fd(const native_handle_t *h)
+          vk_android_idroid_pick_anb_fd(struct vk_device *device,
+                                        const native_handle_t *h,
+                                        uint32_t img_mem_type_bits,
+                                        uint32_t *out_type_bits)
           {
-             if (!h || h->numFds <= 0)
+             int fallback = -1;
+             if (!h)
                 return -1;
              for (int i = 0; i < h->numFds; i++) {
                 int fd = h->data[i];
-                if (fd >= 0 && lseek(fd, 0, SEEK_END) > 0)
+                if (fd < 0)
+                   continue;
+                if (fallback < 0)
+                   fallback = fd;
+                VkMemoryFdPropertiesKHR fd_props = {
+                   .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+                };
+                VkResult r = device->dispatch_table.GetMemoryFdPropertiesKHR(
+                   (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                   fd, &fd_props);
+                if (r != VK_SUCCESS)
+                   continue;
+                uint32_t compat = img_mem_type_bits & fd_props.memoryTypeBits;
+                if (compat) {
+                   if (out_type_bits)
+                      *out_type_bits = fd_props.memoryTypeBits;
                    return fd;
+                }
              }
-             return h->data[0];
+             return fallback;
           }
           """
 
@@ -366,8 +395,8 @@ jobs:
                   record("fix2/anb_import", "NOT-FOUND", "缺少 src/vulkan/runtime/vk_android.c")
                   return
               text = target.read_text(encoding="utf-8", errors="surrogateescape")
-              if "vk_android_idroid_first_seekable_fd" in text:
-                  record("fix2/anb_import", "ALREADY", "该文件已含 seekable-fd 辅助函数")
+              if "vk_android_idroid_pick_anb_fd" in text:
+                  record("fix2/anb_import", "ALREADY", "该文件已含 ANB fd 探测辅助函数")
                   return
               span = find_function_body(text, "vk_android_import_anb_memory")
               if not span:
@@ -382,18 +411,48 @@ jobs:
               new_body, how = body, None
 
               if "handle->data[0]" in new_body:
-                  # 实测 26.3 树里是 anb->handle->data[0]（带前缀链）：必须把整个
-                  # <前缀链>handle 当作参数整体传给辅助函数；纯字面替换会产出
-                  # anb->vk_android_idroid_first_seekable_fd(handle)，编译必炸（CI 实证）。
-                  # 正则匹配"标识符链（-> 或 . 连接）接 ->data[0]"，深层链（a->b.c->handle）
-                  # 一并覆盖；前缀组无法停在 '.' 后，旧的"前缀+handle 字面"写法漏深层链。
+                  # 策略 B：不换 fd 表达式本身，而是把"取 fd + 查询属性"整段重写为
+                  # 逐 fd 探测。分两步：
+                  #   (1) 把 `int dma_buf_fd = <链>handle->data[0];` 改为
+                  #       `int dma_buf_fd = -1; /* idroid: picked below */`
+                  #   (2) 在 GetImageMemoryRequirements（mem_reqs 之后）后插入
+                  #       探测调用，探测结果赋给 dma_buf_fd。
+                  # 注：真实源码形状（K50 验证轮实测）为：
+                  #     int dma_buf_fd = anb->handle->data[0];
+                  #     ... GetImageMemoryRequirements ...&mem_reqs);
+                  #     device->dispatch_table.GetMemoryFdPropertiesKHR(
+                  #        (VkDevice)device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+                  #        dma_buf_fd, &fd_props);
                   new_body, nsub = re.subn(
                       r"(?<![A-Za-z0-9_.])((?:[A-Za-z_]\w*(?:->|\.))*[A-Za-z_]\w*)->data\[0\]",
-                      lambda m: "vk_android_idroid_first_seekable_fd(" + m.group(1) + ")",
+                      lambda m: "-1 /* idroid: ANB fd picked by probing below */",
                       new_body,
                   )
                   if nsub:
-                      how = f"<标识符链>->data[0] -> first seekable fd（改写 {nsub} 处，含前缀链）"
+                      # 探测段用赋值（不重新声明），避免与函数开头
+                      # `int dma_buf_fd = -1` 重复声明导致编译错误。
+                      probe = (
+                          "\n   dma_buf_fd = vk_android_idroid_pick_anb_fd(\n"
+                          "      device, anb->handle, mem_reqs.memoryTypeBits, NULL);\n"
+                          "   if (dma_buf_fd < 0) {\n"
+                          "      mesa_loge(\"idroid: no usable ANB fd among %d\",\n"
+                          "                anb->handle->numFds);\n"
+                          "      return VK_ERROR_INVALID_EXTERNAL_HANDLE;\n"
+                          "   }\n"
+                      )
+                      probe2 = re.search(
+                          r"GetImageMemoryRequirements\s*\([\s\S]{0,400}?&mem_reqs\s*\);",
+                          new_body,
+                      )
+                      if probe2:
+                          insert_at = probe2.end()
+                          new_body = new_body[:insert_at] + probe + new_body[insert_at:]
+                          how = (
+                              f"逐 fd 探测选 dmabuf（改写取值 {nsub} 处 + 注入探测段，"
+                              "兼容 memType 交集判定）"
+                          )
+                      else:
+                          how = None
               elif re.search(r"for\s*\([^)]*numFds", new_body):
                   out = []
                   for ln in new_body.splitlines(keepends=True):

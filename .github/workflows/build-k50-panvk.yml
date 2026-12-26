@@ -382,10 +382,18 @@ jobs:
               new_body, how = body, None
 
               if "handle->data[0]" in new_body:
-                  new_body = new_body.replace(
-                      "handle->data[0]", "vk_android_idroid_first_seekable_fd(handle)"
+                  # 实测 26.3 树里是 anb->handle->data[0]（带前缀链）：必须把整个
+                  # <前缀链>handle 当作参数整体传给辅助函数；纯字面替换会产出
+                  # anb->vk_android_idroid_first_seekable_fd(handle)，编译必炸（CI 实证）。
+                  # 正则匹配"标识符链（-> 或 . 连接）接 ->data[0]"，深层链（a->b.c->handle）
+                  # 一并覆盖；前缀组无法停在 '.' 后，旧的"前缀+handle 字面"写法漏深层链。
+                  new_body, nsub = re.subn(
+                      r"(?<![A-Za-z0-9_.])((?:[A-Za-z_]\w*(?:->|\.))*[A-Za-z_]\w*)->data\[0\]",
+                      lambda m: "vk_android_idroid_first_seekable_fd(" + m.group(1) + ")",
+                      new_body,
                   )
-                  how = "handle->data[0] -> first seekable fd"
+                  if nsub:
+                      how = f"<标识符链>->data[0] -> first seekable fd（改写 {nsub} 处，含前缀链）"
               elif re.search(r"for\s*\([^)]*numFds", new_body):
                   out = []
                   for ln in new_body.splitlines(keepends=True):

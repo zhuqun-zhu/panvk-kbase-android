@@ -583,6 +583,65 @@ jobs:
               record(fid, "APPLIED", f"{path.name}：改写 {len(ns_calls)} 处纳秒版调用{note}")
 
 
+          def fix5_describe_linear(root: Path):
+              # K50/HyperOS（vendor API 31，只有 HIDL mapper4，而 HIDL 后端默认编译关闭，
+              # 且应用域 dlopen vendor 库基本必被 linker 拒绝）：u_gralloc 元数据永远查不到，
+              # gpuhost 每帧 import ImageReader 的 ANB 都在 vk_android_get_ahb_layout 挂掉
+              # （logcat 实测 13957 次 "u_gralloc_get_buffer_basic_info failed"→present 死锁）。
+              # p014 的 cpu-linear-probe 只保驱动自建（owned）AHB，保不了 import 的系统 buffer。
+              # 本修复：vk_android_get_ahb_layout 在 probe 也失败后，若 AHardwareBuffer_describe
+              # 给出单层 32bpp + 合法 stride（desc 字段是 NDK API 合约，非猜测），直接信任
+              # LINEAR 布局（MTK gralloc4 对这类 buffer 分配线性布局）。风险：若实际是
+              # AFBC 压缩 buffer，GPU 写会花屏/损坏（不 crash），可回退。
+              target = root / "src/vulkan/runtime/vk_android.c"
+              if not target.exists():
+                  record("fix5/describe_linear", "NOT-FOUND", "缺少 src/vulkan/runtime/vk_android.c")
+                  return
+              text = target.read_text(encoding="utf-8", errors="surrogateescape")
+              if "idroid fix5: describe-trusted LINEAR" in text:
+                  record("fix5/describe_linear", "ALREADY", str(target.relative_to(root)))
+                  return
+              i = text.find("result = vk_android_probe_linear_ahb(")
+              if i < 0:
+                  # p014 未应用的形态：直接找 vk_android_get_ahb_layout 尾部的 return result
+                  i = text.find("vk_android_get_ahb_layout")
+                  if i < 0:
+                      record("fix5/describe_linear", "NOT-FOUND", "没有 vk_android_probe_linear_ahb 也没有 vk_android_get_ahb_layout")
+                      return
+              j = text.find("return result;", i)
+              if j < 0:
+                  record("fix5/describe_linear", "NOT-FOUND", "锚点后没有 return result;")
+                  return
+              j0 = text.rfind("\n", i, j) + 1  # return 行首，保留其原有缩进
+              block = """\
+             /* idroid fix5 (K50/HyperOS, vendor API 31, mapper unreachable):
+              * AHardwareBuffer_desc fields are an NDK API contract (not a guess);
+              * MTK gralloc4 allocates single-plane 32bpp AHBs linearly.  Trust the
+              * describe()d layout when the mapper metadata path refused everything. */
+             if (result == VK_ERROR_INVALID_EXTERNAL_HANDLE &&
+                 description.layers == 1 && description.width && description.height &&
+                 description.stride >= description.width &&
+                 (description.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM ||
+                  description.format == AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM ||
+                  description.format == AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM)) {
+                memset(out, 0, sizeof(*out));
+                memset(out_layouts, 0, sizeof(*out_layouts) * max_planes);
+                out->sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+                out->pPlaneLayouts = out_layouts;
+                out->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+                out->drmFormatModifierPlaneCount = 1;
+                out_layouts[0].rowPitch = (uint64_t)description.stride * 4;
+                result = VK_SUCCESS;
+                mesa_logi("idroid fix5: describe-trusted LINEAR %ux%u fmt=%u stride=%u",
+                          description.width, description.height, description.format,
+                          description.stride);
+             }
+          """
+              text = text[:j0] + block + text[j0:]
+              target.write_text(text, encoding="utf-8", errors="surrogateescape")
+              record("fix5/describe_linear", "APPLIED", "vk_android.c：describe 信任 LINEAR 兜底（单层 32bpp）")
+
+
           def main():
               ap = argparse.ArgumentParser()
               ap.add_argument("--tree", required=True, help="打好补丁栈的 Mesa 工作树")
@@ -623,6 +682,8 @@ jobs:
                       "panvk physical device 里没有 u_cnd_monotonic_timedwait 调用",
                   )
 
+              fix5_describe_linear(root)
+
               print("\n== 汇总")
               for fid, status, detail in RESULTS:
                   print(f"   {fid:32s} {status:10s} {detail}")
@@ -649,14 +710,20 @@ jobs:
             --report "$PWD/fix-report.txt"
           echo '--- 复检关键改动 ---'
           grep -rn "kbase_node_path\[0\])" "$PWD/work/mesa-universal/src/panfrost/vulkan" | head -n 5 || true
-          grep -rn "vk_android_idroid_first_seekable_fd" "$PWD/work/mesa-universal/src/vulkan/runtime/vk_android.c" | head -n 3 || true
+          grep -rn "vk_android_idroid_pick_anb_fd" "$PWD/work/mesa-universal/src/vulkan/runtime/vk_android.c" | head -n 3 || true
           grep -rn "vk_idroid_timedwait" "$PWD/work/mesa-universal/src/vulkan/util/vk_sync_timeline.c" | head -n 3 || true
+          grep -rn "idroid fix5: describe-trusted LINEAR" "$PWD/work/mesa-universal/src/vulkan/runtime/vk_android.c" | head -n 3 || true
 
       - name: 交叉编译 Android arm64 驱动
         run: |
           set -euo pipefail
           export MESA="$PWD/work/mesa-universal"
           export PANVK_JOBS=4
+          # K50（vendor API 31，HyperOS/Android 14）只有 HIDL mapper@4.0；
+          # 开启被 016 默认编译关掉的 HIDL 后端，让 u_gralloc 有第二条元数据
+          # 通路（若应用域能 dlopen，这是最正的路；被拒也无妨，fix5 兑底在）。
+          sed -i "s/^c_args = \[\]/c_args = ['-DPANVK_GRALLOC_HIDL_MAPPER4']/" meson/android-aarch64.ini
+          grep -n "c_args" meson/android-aarch64.ini
           bash ./scripts/build-android.sh --profile g615-v11-csf
 
       - name: 校验产物并算哈希

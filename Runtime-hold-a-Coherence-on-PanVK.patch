@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: zhuqun-zhu <zhuqun-zhu@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:00:00 +0800
+Subject: [PATCH] Runtime: hold a Coherence on PanVK
+
+PanVK on a Mali that does not snoop the CPU's caches (MediaTek's Mali-G610 runs kbase's COHERENCY_NONE) flags its Shared type HOST_COHERENT (an uncached heap), so Coherence::of holds none: the non_coherent_host_import gate then refuses every host import, and each degrades to a copy. Hold a Coherence anyway on aarch64 Android's PanVK: PanVK implements vkFlushMappedMemoryRanges and vkInvalidateMappedMemoryRanges with real CPU cache maintenance (pan_kmod's PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH and FLUSH_AND_INVALIDATE), so a non-coherent host import is maintained exactly as ARM's proprietary driver's is, while the flushes over the coherent Shared pool are redundant no-ops. M2V_PANVK_FORCE_COHERENCE=0 turns the hold off, for A/B on the same build.
+
+Upstream-Status: Inappropriate [device-specific experiment]
+---
+ crates/metal2vulkan-runtime/src/coherence.rs | 16 +++++++++++++++-
+ crates/metal2vulkan-runtime/src/device.rs    | 15 +++++++++++++++
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 6f98fc4dcb19bd860bc67db1eaeb5a30207aa172..e27487a4f8e56fafad2fbdcea0866de8d906eb61 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -315,7 +315,8 @@ impl Ranges {
+     }
+ }
+ 
+-/// The device's side of coherence, held only where its Shared type is not host-coherent: the atom
++/// The device's side of coherence, held where its Shared type is not host-coherent, or where
++/// `forced` holds one against its word: the atom
+ /// ranges widen to, and the written ranges of each command buffer committed and not yet retired
+ /// that may write Shared memory, which a shared event's signal seen settles.
+ pub(crate) struct Coherence {
+@@ -341,6 +342,19 @@ impl Coherence {
+         })
+     }
+ 
++    /// A Coherence held where `of` holds none, against the Shared type's own word: on Mesa's
++    /// PanVK over a Mali that does not snoop the CPU's caches, the Shared type (an uncached
++    /// heap) is flagged host-coherent while the host pointer's query offers only cached
++    /// non-coherent types, so `device.rs` holds this one there, that its non-coherent host
++    /// imports are taken and maintained. The flushes and invalidates over the coherent Shared
++    /// pool are redundant no-ops.
++    pub(crate) fn forced(atom: u64) -> Coherence {
++        Coherence {
++            atom: atom.max(1),
++            flight: Mutex::new(Vec::new()),
++        }
++    }
++
+     /// What a command buffer holds of Shared memory as its recording starts, nothing written yet:
+     /// boxed, so a command buffer of a device whose Shared type is host-coherent holds one `None`
+     /// pointer in its place.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 915bfbc9795b0eb15e0ac984d9deff1acaaf339d..3020a95d021c64abf39ff3b2f8c4f2e967c67dd1 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1464,6 +1464,21 @@ impl Device {
+         let rebinds_arrays = qualcomm;
+         let adreno_drain_compute_bda = qualcomm;
+         let driver_id = vulkan12.driver_id.as_raw();
++        let panvk_forced_coherence = cfg!(all(target_os = "android", target_arch = "aarch64"))
++            && driver == vk::DriverId::MESA_PANVK
++            && std::env::var_os("M2V_PANVK_FORCE_COHERENCE").map_or(true, |value| value != "0");
++        // PanVK on a Mali that does not snoop the CPU's caches (kbase's COHERENCY_NONE) flags
++        // its Shared type HOST_COHERENT (an uncached heap), so `Coherence::of` holds none and,
++        // its host pointer's query offering only cached non-coherent types, every host import
++        // is refused and degrades to a copy. Hold a Coherence anyway: PanVK's
++        // vkFlushMappedMemoryRanges and vkInvalidateMappedMemoryRanges do real CPU cache
++        // maintenance (pan_kmod's PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH and its
++        // FLUSH_AND_INVALIDATE), so a non-coherent host import is maintained as ARM's
++        // proprietary driver's is, and the flushes over the coherent Shared pool are
++        // redundant no-ops. M2V_PANVK_FORCE_COHERENCE=0 leaves it unheld.
++        let coherence = coherence.or_else(|| {
++            panvk_forced_coherence.then(|| crate::coherence::Coherence::forced(atom))
++        });
+         // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+         // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+         // Point of Coherency covers all virtual aliases of the same physical page (including

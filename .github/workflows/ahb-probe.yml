@@ -1,0 +1,41 @@
+name: build-ahb-probe
+
+on:
+  workflow_dispatch:
+
+env:
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout（提供 gpu-ahb-probe.c）
+        uses: actions/checkout@v5
+
+      - name: 重建 SDK 目录（修复预装目录属主）
+        run: |
+          sudo mkdir -p /usr/local/lib/android/sdk
+          sudo chown -R "$(id -un):$(id -gn)" /usr/local/lib/android/sdk
+
+      - name: 安装 Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: ndk;29.0.14206865
+
+      - name: 编译探测程序
+        run: |
+          CC="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          "$CC" --target=aarch64-linux-android26 -O2 -Wall -Wextra \
+            -o ahb-probe gpu-ahb-probe.c -landroid -ldl -llog
+          file ahb-probe
+          "$ANDROID_SDK_ROOT/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" ahb-probe
+          ls -la ahb-probe
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ahb-probe
+          path: ahb-probe
+          if-no-files-found: error

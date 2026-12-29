@@ -69,8 +69,15 @@ int main(int argc, char **argv) {
     // ---- G2: the bundled driver's device extensions ----
     void *drv = dlopen(argv[1], RTLD_NOW);
     if (!drv) { printf("PROBE: FATAL dlopen(%s): %s\n", argv[1], dlerror()); return 1; }
+    // PanVK 作为 Vulkan ICD 导出的是 vk_icdGetInstanceProcAddr，而非 vkGetInstanceProcAddr
+    const char *gipa_sym = "vkGetInstanceProcAddr";
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(drv, "vkGetInstanceProcAddr");
-    if (!gipa) { printf("PROBE: FATAL no vkGetInstanceProcAddr in driver\n"); return 1; }
+    if (!gipa) {
+        gipa_sym = "vk_icdGetInstanceProcAddr";
+        gipa = (PFN_vkGetInstanceProcAddr)dlsym(drv, "vk_icdGetInstanceProcAddr");
+    }
+    if (!gipa) { printf("PROBE: FATAL no vkGetInstanceProcAddr/vk_icdGetInstanceProcAddr in driver\n"); return 1; }
+    printf("PROBE: G2 gipa via %s\n", gipa_sym);
     PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext =
         (PFN_vkEnumerateInstanceExtensionProperties)gipa(NULL, "vkEnumerateInstanceExtensionProperties");
     (void)enum_inst_ext;

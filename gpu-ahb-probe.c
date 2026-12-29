@@ -16,6 +16,8 @@
 #include <string.h>
 
 #include <android/hardware_buffer.h>
+
+#define VK_USE_PLATFORM_ANDROID_KHR 1
 #include <vulkan/vulkan.h>
 
 static const uint64_t kSizes[] = { 16ull << 20, 64ull << 20, 256ull << 20,
@@ -39,7 +41,8 @@ static void try_blob(uint64_t bytes, uint64_t extra_usage, const char *tag) {
                     -1, NULL, &ptr);
         int touched = 0;
         if (lock == 0 && ptr) { memset(ptr, 0x5A, 4096); touched = 1; }
-        if (lock == 0) AHardwareBuffer_unlock(buf, &ptr);
+        int32_t fence = -1;
+        if (lock == 0) AHardwareBuffer_unlock(buf, &fence);
         printf("PROBE: G1 %s 0x%llx bytes ALLOC_OK lock=%d touched=%d\n",
                tag, (unsigned long long)bytes, lock, touched);
         AHardwareBuffer_release(buf);

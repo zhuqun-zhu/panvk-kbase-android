@@ -1,0 +1,452 @@
+From a620a002e9538f17c41d90e64d94892f1d8ce815 Mon Sep 17 00:00:00 2001
+From: zhuqun-zhu <zhuqun-zhu@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:35:26 +0800
+Subject: [PATCH] Android: region in an AHardwareBuffer's dma-buf, imported
+ once
+
+---
+ crates/reims-vgpu-vulkan/src/os.rs            |   5 +
+ crates/reims-vgpu-vulkan/src/os/linux.rs      |   4 +
+ crates/reims-vgpu-vulkan/src/os/linux/ahb.rs  | 168 ++++++++++++++++++
+ .../src/os/linux/device_lend.rs               |  13 ++
+ crates/reims-vgpu-vulkan/src/os/linux/vm.rs   |  96 ++++++++++
+ .../src/rt_platform/buffer.rs                 |  39 +++-
+ 6 files changed, 324 insertions(+), 1 deletion(-)
+ create mode 100644 crates/reims-vgpu-vulkan/src/os/linux/ahb.rs
+
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+index 0ca8e87..f6c0bcf 100644
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -140,6 +140,11 @@ pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
+ /// (`os/linux/import.rs`).
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub(crate) use host_os::{learn_dma_buf_granule, views_need_files};
++/// On Android: whether a range lies in the graphics device's region (an `AHardwareBuffer` whose
++/// dma-buf the region's mapping is of, `os/linux/vm.rs`), and the region's dma-buf file, its
++/// length and the range's first byte's offset in it.
++#[cfg(target_os = "android")]
++pub(crate) use host_os::{region_file_of, region_holds};
+ /// The Objective-C message layer the window's AppKit side sends through, on macOS
+ /// (`os/macos/msg.rs`).
+ #[cfg(target_os = "macos")]
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
+index 095723f..3db4e61 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux.rs
+@@ -6,6 +6,8 @@
+ //! handed back to Linux (`heap_trim`). No Objective-C runs here: core pushes no autorelease pool
+ //! where none is installed.
+ 
++#[cfg(target_os = "android")]
++mod ahb;
+ mod budget;
+ mod clock;
+ mod device_lend;
+@@ -39,6 +41,8 @@ pub use lease::{GuestMemoryLease, lease_guest_memory};
+ pub(crate) use thread_times::{keep_thread_name, thread_times};
+ pub use threads::LinuxThreads;
+ pub use vm::{LinuxVm, RegionMemory};
++#[cfg(target_os = "android")]
++pub(crate) use vm::{region_file_of, region_holds};
+ 
+ #[cfg(test)]
+ pub(crate) use vm::allocate_aliasable;
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/ahb.rs b/crates/reims-vgpu-vulkan/src/os/linux/ahb.rs
+new file mode 100644
+index 0000000..19d1c9a
+--- /dev/null
++++ b/crates/reims-vgpu-vulkan/src/os/linux/ahb.rs
+@@ -0,0 +1,168 @@
++//! On Android: a graphics device's region in an `AHardwareBuffer` (a BLOB), whose dma-buf the
++//! Vulkan driver imports as any other: the region's pages reach the GPU as a dma-buf, where on
++//! Linux a udmabuf is made of the region's memfd and Android has no `/dev/udmabuf`.
++//!
++//! The buffer is allocated through the NDK's `AHardwareBuffer_allocate`; the dma-buf file
++//! descriptor is taken from the `native_handle_t` that the library's not-public
++//! `AHardwareBuffer_getNativeHandle` returns (an exported symbol of `libandroid.so` on the
++//! device), and duplicated, since the handle's own descriptors belong to the buffer.
++
++use std::ffi::{CStr, c_char, c_int, c_void};
++use std::os::fd::{FromRawFd, OwnedFd};
++use std::sync::OnceLock;
++
++/// `AHardwareBuffer_Desc`
++#[repr(C)]
++struct Desc {
++    width: u32,
++    height: u32,
++    layers: u32,
++    format: u32,
++    usage: u64,
++    stride: u32,
++    rfu0: u32,
++    rfu1: u64,
++}
++
++/// `native_handle_t`: three `int`s, then `num_fds` file descriptors in `data`.
++#[repr(C)]
++struct NativeHandle {
++    version: c_int,
++    num_fds: c_int,
++    num_ints: c_int,
++}
++
++const FORMAT_BLOB: u32 = 0x21;
++const USAGE_CPU_READ_OFTEN: u64 = 3;
++const USAGE_CPU_WRITE_RARELY: u64 = 2 << 4;
++const USAGE_GPU_DATA_BUFFER: u64 = 1 << 24;
++
++const RTLD_NOW: c_int = 2;
++
++unsafe extern "C" {
++    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
++    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
++}
++
++type AllocateFn = unsafe extern "C" fn(*const Desc, *mut *mut c_void) -> c_int;
++type ReleaseFn = unsafe extern "C" fn(*mut c_void);
++type NativeHandleFn = unsafe extern "C" fn(*const c_void) -> *const NativeHandle;
++
++struct Api {
++    allocate: AllocateFn,
++    release: ReleaseFn,
++    native_handle: NativeHandleFn,
++}
++
++fn api() -> Option<&'static Api> {
++    static API: OnceLock<Option<Api>> = OnceLock::new();
++    API.get_or_init(|| {
++        // SAFETY: `libandroid.so` is the device's own library; the symbol pointers are only ever
++        // called with the types the NDK declares for them.
++        unsafe {
++            let handle = dlopen(c"libandroid.so".as_ptr(), RTLD_NOW);
++            if handle.is_null() {
++                log::warn!("ahb: dlopen(libandroid.so) gave none");
++                return None;
++            }
++            let get = |name: &CStr| dlsym(handle, name.as_ptr());
++            let allocate = get(c"AHardwareBuffer_allocate");
++            let release = get(c"AHardwareBuffer_release");
++            let native_handle = get(c"AHardwareBuffer_getNativeHandle");
++            if allocate.is_null() || release.is_null() || native_handle.is_null() {
++                log::warn!(
++                    "ahb: a symbol is missing (allocate={allocate:p} release={release:p} \
++                     native_handle={native_handle:p})"
++                );
++                return None;
++            }
++            Some(Api {
++                allocate: std::mem::transmute::<*mut c_void, AllocateFn>(allocate),
++                release: std::mem::transmute::<*mut c_void, ReleaseFn>(release),
++                native_handle: std::mem::transmute::<*mut c_void, NativeHandleFn>(native_handle),
++            })
++        }
++    })
++    .as_ref()
++}
++
++/// A BLOB `AHardwareBuffer` kept alive: released when dropped.
++#[derive(Debug)]
++pub(super) struct Buffer {
++    ptr: usize,
++}
++
++impl Drop for Buffer {
++    fn drop(&mut self) {
++        if let Some(api) = api() {
++            // SAFETY: the pointer came from `AHardwareBuffer_allocate` and is released once.
++            unsafe { (api.release)(self.ptr as *mut c_void) };
++        }
++    }
++}
++
++/// A new BLOB buffer of `length` bytes (CPU read often, CPU write rarely, GPU data buffer) and a
++/// duplicate of the dma-buf file descriptor in its native handle. `None` where any step fails,
++/// with a log line saying which.
++pub(super) fn allocate(length: u64) -> Option<(OwnedFd, Buffer)> {
++    let api = api()?;
++    let Ok(width) = u32::try_from(length) else {
++        log::warn!("ahb: {length} bytes do not fit a BLOB's width");
++        return None;
++    };
++    let desc = Desc {
++        width,
++        height: 1,
++        layers: 1,
++        format: FORMAT_BLOB,
++        usage: USAGE_CPU_READ_OFTEN | USAGE_CPU_WRITE_RARELY | USAGE_GPU_DATA_BUFFER,
++        stride: 0,
++        rfu0: 0,
++        rfu1: 0,
++    };
++    let mut raw: *mut c_void = std::ptr::null_mut();
++    // SAFETY: `desc` is a valid descriptor and `raw` a writable pointer.
++    let r = unsafe { (api.allocate)(&desc, &mut raw) };
++    if r != 0 || raw.is_null() {
++        log::warn!("ahb: AHardwareBuffer_allocate({length}) = {r}");
++        return None;
++    }
++    let buffer = Buffer { ptr: raw as usize };
++    // SAFETY: `raw` is a live buffer for as long as `buffer` lives.
++    let handle = unsafe { (api.native_handle)(raw) };
++    if handle.is_null() {
++        log::warn!("ahb: AHardwareBuffer_getNativeHandle gave none");
++        return None;
++    }
++    // SAFETY: the handle's first fields are the three `int`s, then its descriptors.
++    let num_fds = unsafe { (*handle).num_fds };
++    let fds = unsafe { (handle as *const c_int).add(3) };
++    let mut chosen: Option<c_int> = None;
++    for i in 0..num_fds.max(0) {
++        // SAFETY: `i` is below the handle's count.
++        let fd = unsafe { *fds.add(i as usize) };
++        let link = std::fs::read_link(format!("/proc/self/fd/{fd}"))
++            .map(|p| p.display().to_string())
++            .unwrap_or_default();
++        log::info!("ahb: handle fd[{i}] = {fd} -> {link}");
++        if chosen.is_none() {
++            chosen = Some(fd);
++        }
++    }
++    let Some(fd) = chosen else {
++        log::warn!("ahb: the native handle names no descriptor");
++        return None;
++    };
++    // SAFETY: `fd` is a live descriptor; the duplicate is ours alone.
++    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
++    if dup < 0 {
++        log::warn!(
++            "ahb: dup of the handle's descriptor failed: {}",
++            std::io::Error::last_os_error()
++        );
++        return None;
++    }
++    // SAFETY: a descriptor just made, owned from here on.
++    let owned = unsafe { OwnedFd::from_raw_fd(dup) };
++    Some((owned, buffer))
++}
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+index 1341fec..2234444 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/device_lend.rs
+@@ -65,6 +65,19 @@ pub fn dma_buf_of_host(
+     ranges: &[(u64, u64)],
+ ) -> Result<LentDmaBuf, LendRefusal> {
+     let first = first.as_ptr().addr().to_u64();
++    // On Android the region is an AHardwareBuffer: its dma-buf is the file the pages lie in, so
++    // the dma-buf of a range of it is the region's own, a duplicate of its descriptor, sized the
++    // whole region, the range where it lies in it.
++    #[cfg(target_os = "android")]
++    if let Some((file, size, offset)) = vm::region_file_of(first, length) {
++        use std::os::fd::AsFd as _;
++        let fd = file
++            .as_fd()
++            .try_clone_to_owned()
++            .map_err(|e| LendRefusal::Refused(format!("no duplicate of the region's dma-buf: {e}")))?;
++        let offsets = ranges.iter().map(|&(start, _)| offset + start).collect();
++        return Ok(LentDmaBuf { fd, size, offsets });
++    }
+     let (pages, offsets) = pages_of(first, length, vm::page_size(), ranges)
+         .map_err(|why| LendRefusal::Refused(why.to_owned()))?;
+     let size = pages.iter().map(|&(_, length)| length).sum();
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+index 94f2a8a..7ccddde 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/vm.rs
+@@ -568,11 +568,58 @@ pub struct RegionMemory {
+     first: u64,
+     length: u64,
+     registration: Option<files::Registration>,
++    /// On Android: the `AHardwareBuffer` whose dma-buf the region's mapping is, released as it
++    /// drops.
++    #[cfg(target_os = "android")]
++    ahb: Option<super::ahb::Buffer>,
++}
++
++/// On Android: the graphics device's region's dma-buf: the host range it is mapped at, its length,
++/// and the file itself.
++#[cfg(target_os = "android")]
++struct RegionFile {
++    first: u64,
++    length: u64,
++    file: Arc<OwnedFd>,
++}
++
++/// On Android: the region's dma-buf, while a [`RegionMemory`] of it lives.
++#[cfg(target_os = "android")]
++static REGION: std::sync::Mutex<Option<RegionFile>> = std::sync::Mutex::new(None);
++
++/// On Android: whether the `len` bytes at `at` lie in the graphics device's region.
++#[cfg(target_os = "android")]
++pub(crate) fn region_holds(at: u64, len: u64) -> bool {
++    let guard = REGION
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    guard.as_ref().is_some_and(|region| {
++        at >= region.first
++            && at
++                .checked_add(len)
++                .is_some_and(|end| end <= region.first + region.length)
++    })
++}
++
++/// On Android: the region's dma-buf file, its length and the offset of `at` in it, where the whole
++/// `len` bytes at `at` lie in the region.
++#[cfg(target_os = "android")]
++pub(crate) fn region_file_of(at: u64, len: u64) -> Option<(Arc<OwnedFd>, u64, u64)> {
++    let guard = REGION
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner);
++    let region = guard.as_ref()?;
++    (at >= region.first
++        && at
++            .checked_add(len)
++            .is_some_and(|end| end <= region.first + region.length))
++    .then(|| (Arc::clone(&region.file), region.length, at - region.first))
+ }
+ 
+ impl RegionMemory {
+     /// `len` bytes of zeros, rounded up to whole pages; `None` for none, or where the kernel gives
+     /// no file ([`memfd`], counted as the host's memory running out) or no mapping of it.
++    #[cfg(not(target_os = "android"))]
+     pub fn new(len: u64) -> Option<RegionMemory> {
+         let (_, length) = pages(HostAddr::NULL, len)?;
+         if length == 0 {
+@@ -593,6 +640,43 @@ impl RegionMemory {
+         })
+     }
+ 
++    /// On Android, `len` bytes rounded up to whole pages of an `AHardwareBuffer` (a BLOB): its
++    /// dma-buf, the descriptor in the buffer's native handle, mapped shared and registered in the
++    /// backing table, so the pages' file, and dma-buf of them, is the region's own
++    /// ([`super::ahb`]). `None` where the buffer or its mapping is refused.
++    #[cfg(target_os = "android")]
++    pub fn new(len: u64) -> Option<RegionMemory> {
++        let (_, length) = pages(HostAddr::NULL, len)?;
++        if length == 0 {
++            return None;
++        }
++        let (first, backing, ahb) = reclaiming(|| {
++            let (fd, ahb) = super::ahb::allocate(length)?;
++            let backing = Backing {
++                file: Arc::new(fd),
++                offset: 0,
++            };
++            let first = file(None, length, &backing, VmProt::READ | VmProt::WRITE).ok()?;
++            Some((first, backing, ahb))
++        })?;
++        {
++            let mut guard = REGION
++                .lock()
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            *guard = Some(RegionFile {
++                first,
++                length,
++                file: Arc::clone(&backing.file),
++            });
++        }
++        Some(RegionMemory {
++            first,
++            length,
++            registration: Some(files::Registration::new(first, length, backing)),
++            ahb: Some(ahb),
++        })
++    }
++
+     /// Its first byte.
+     pub fn base(&self) -> *mut u8 {
+         ptr(self.first).cast()
+@@ -606,6 +690,18 @@ impl Drop for RegionMemory {
+     /// `reims-vgpu`'s `graphics::sink`), runs once the runtime has freed the buffer's import.
+     fn drop(&mut self) {
+         drop(self.registration.take());
++        #[cfg(target_os = "android")]
++        {
++            {
++                let mut guard = REGION
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                if guard.as_ref().is_some_and(|region| region.first == self.first) {
++                    *guard = None;
++                }
++            }
++            self.ahb.take();
++        }
+         // SAFETY: the mapping `new` made, which nothing reaches after this.
+         unsafe { libc::munmap(ptr(self.first), self.length.to_usize()) };
+     }
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+index 5ff96df..f9aee0a 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
+@@ -2020,7 +2020,15 @@ fn no_copy(
+                     };
+                     let made = import_pages(device, sel, first, length, access, then);
+                     let (block, offset) = made.ok_or(NilCause::Memory)?;
+-                    (block, offset, None, false)
++                    // On Android the region's pages are one import shared by every block of
++                    // them ([`REGION_BLOCK`]), whose release is not this buffer's: the buffer
++                    // runs its deallocator as it goes, as one over a known block does.
++                    #[cfg(target_os = "android")]
++                    let deallocator = crate::os::region_holds(first.addr().to_u64(), length)
++                        .then(|| Arc::clone(slot));
++                    #[cfg(not(target_os = "android"))]
++                    let deallocator = None;
++                    (block, offset, deallocator, false)
+                 }
+             }
+         }
+@@ -2657,6 +2665,12 @@ impl DmaBufNo {
+     }
+ }
+ 
++/// On Android: the one import of the graphics device's region (an `AHardwareBuffer`'s dma-buf,
++/// imported whole), whose clones every block of the region's pages is, at its offset in the
++/// region.
++#[cfg(target_os = "android")]
++static REGION_BLOCK: std::sync::Mutex<Option<rt::Block>> = std::sync::Mutex::new(None);
++
+ /// rt's import of a dma-buf of the files behind `pages`, the `len` bytes of whole pages at their
+ /// address, for `sel`, rt's release of it from `release`, uncounted: the block, and the offset of
+ /// the pages' first byte in it, whose host address the device keeps for the block
+@@ -2704,6 +2718,20 @@ fn dma_buf(
+     // The pages' first byte lies `skip` into the dma-buf, whose first byte the host maps `skip`
+     // before it: the host's pages are whole in it.
+     let skip = lent.offsets.first().copied().unwrap_or(0);
++    // On Android the region is one dma-buf (an AHardwareBuffer's): its whole is imported once
++    // and every block of its pages is that import, at its offset in the region.
++    #[cfg(target_os = "android")]
++    let region = crate::os::region_holds(at.as_ptr().addr().to_u64(), len);
++    #[cfg(target_os = "android")]
++    if region {
++        let cached = REGION_BLOCK
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner)
++            .clone();
++        if let Some(block) = cached {
++            return Ok((block, skip));
++        }
++    }
+     let mapped = device.known_blocks().mapped.clone();
+     let id = Arc::new(OnceLock::new());
+     let release = release(mapped.clone(), Arc::clone(&id));
+@@ -2716,6 +2744,15 @@ fn dma_buf(
+             let first = at.as_ptr().addr().to_u64().wrapping_sub(skip);
+             let again = None;
+             mapped.0.lock().insert(block.id, Mapped { first, again });
++            #[cfg(target_os = "android")]
++            if region {
++                let mut slot = REGION_BLOCK
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                if slot.is_none() {
++                    *slot = Some(block.clone());
++                }
++            }
+             Ok((block, skip))
+         }
+         Err(refusal) => Err(DmaBufNo::Rt(refusal)),
+-- 
+2.55.0.windows.3
+

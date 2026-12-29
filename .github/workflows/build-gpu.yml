@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout (本仓库，提供补丁文件)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 释放磁盘空间
         run: |
@@ -34,6 +34,11 @@ jobs:
           cp "$OUR_PATCH" idroid/gpu/patches/metal2vulkan/
           echo "$OUR_PATCH" >> idroid/gpu/patches/metal2vulkan/series
           tail -3 idroid/gpu/patches/metal2vulkan/series
+
+      - name: 重建 SDK 目录（清理步骤删掉了预装目录，须把属主还给 runner）
+        run: |
+          sudo mkdir -p /usr/local/lib/android/sdk
+          sudo chown -R "$(id -un):$(id -gn)" /usr/local/lib/android/sdk
 
       - name: 安装 Android SDK / NDK 29
         uses: android-actions/setup-android@v3

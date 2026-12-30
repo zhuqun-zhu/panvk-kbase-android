@@ -5,7 +5,7 @@ on:
 
 env:
   IDROID_PIN: 4303b0f16d2c339d9c2df44ad9711fa0fa5d4673
-  OUR_PATCH: 0001-Android-region-in-an-AHardwareBuffer-s-dma-buf-impor.patch
+  OUR_PATCH: Android-region-in-an-AHardwareBuffer-s-dma-buf-impor.patch
   NDK_VERSION: 29.0.14206865
 
 jobs:
